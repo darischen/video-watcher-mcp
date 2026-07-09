@@ -1,195 +1,112 @@
 #!/usr/bin/env python3
 """
-MCP server wrapping claude-video for claude.ai web UI.
-Exposes video watching as an HTTP+SSE MCP server.
+MCP server wrapping claude-video for the claude.ai web UI.
+
+Serves a single `watch_video` tool over streamable-HTTP (the transport
+claude.ai remote connectors use). The tool runs the bundled watch.py,
+reads the extracted JPEG frames off local disk, and returns them inline as
+base64 image content plus the markdown report (metadata + transcript).
+
+Why inline images: the frames live on THIS server's disk. claude.ai cannot
+Read a server-local file path, so the bytes have to travel in the tool result.
 """
 
-import json
+import base64
+import os
+import shutil
 import subprocess
 import tempfile
-import os
-import sys
 from pathlib import Path
-from typing import Any
 
-from mcp.server.sse import SseServerTransport
-from mcp.server import Server
-from mcp.types import Tool, TextContent, ToolResult
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ImageContent, TextContent
 
-# Initialize MCP server
-server = Server("video-watcher")
+SCRIPTS_DIR = Path(__file__).parent / "scripts"
+WATCH_SCRIPT = SCRIPTS_DIR / "watch.py"
 
-# Path to claude-video scripts (will be baked into container)
-WATCH_SCRIPT = Path(__file__).parent / "scripts" / "watch.py"
+PORT = int(os.environ.get("PORT", "8000"))
+
+# stateless_http: Render's free tier scales to zero, so don't rely on
+# session state surviving between requests.
+mcp = FastMCP(
+    "video-watcher",
+    host="0.0.0.0",
+    port=PORT,
+    stateless_http=True,
+)
 
 
-def run_watch(url: str, max_frames: int = 100) -> dict:
-    """Run the watch.py script and parse output."""
+def _encode_frame(path: Path) -> ImageContent:
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return ImageContent(type="image", data=b64, mimeType="image/jpeg")
+
+
+@mcp.tool()
+def watch_video(url: str, max_frames: int = 30) -> list:
+    """Watch a video from a URL and return its frames plus transcript.
+
+    Downloads the video (yt-dlp), extracts evenly-spaced frames (ffmpeg), and
+    transcribes it (native captions, else Groq/OpenAI Whisper). Returns the
+    frames as inline images and a markdown report with metadata + a
+    timestamped transcript.
+
+    Args:
+        url: Video URL (YouTube, TikTok, Vimeo, X, etc.). yt-dlp-supported hosts.
+        max_frames: Frame cap. Default 30 to keep the response small for the web
+            UI. Hard max 100. Higher = more visual detail but a much larger
+            (slower, pricier) response.
+    """
+    url = (url or "").strip()
+    if not url:
+        return [TextContent(type="text", text="Error: a video URL is required.")]
+
+    max_frames = max(1, min(int(max_frames), 100))
+
+    # Control the working dir so we know exactly where frames land, instead of
+    # scraping watch.py's stderr for the tmp path it picked.
+    work = Path(tempfile.mkdtemp(prefix="watch-mcp-"))
     try:
-        # Run the watch script
         result = subprocess.run(
-            ["python3", str(WATCH_SCRIPT), url, "--max-frames", str(max_frames)],
+            [
+                "python3", str(WATCH_SCRIPT), url,
+                "--max-frames", str(max_frames),
+                "--out-dir", str(work),
+            ],
             capture_output=True,
             text=True,
-            timeout=300,  # 5 minute timeout for very long videos
+            timeout=600,
         )
 
         if result.returncode != 0:
-            return {
-                "status": "error",
-                "error": result.stderr or "Unknown error running watch script",
-            }
+            err = (result.stderr or "unknown error").strip()[-1500:]
+            return [TextContent(type="text", text=f"watch.py failed:\n{err}")]
 
-        # Parse the output to extract working directory and frame paths
-        output = result.stdout
+        # stdout is the markdown report (metadata + frame list + transcript).
+        report = result.stdout.strip()
 
-        # Extract working directory from output
-        work_dir = None
-        for line in output.split('\n'):
-            if 'working dir:' in line.lower():
-                work_dir = line.split('working dir:')[-1].strip()
-                break
-
-        if not work_dir:
-            return {
-                "status": "error",
-                "error": "Could not determine working directory from watch script",
-                "debug": output[:500],
-            }
-
-        work_path = Path(work_dir)
-        frames_dir = work_path / "frames"
-
-        # Extract frame file paths
+        frames_dir = work / "frames"
         frame_files = sorted(frames_dir.glob("frame_*.jpg")) if frames_dir.exists() else []
 
-        # Read transcript if it exists
-        transcript_file = work_path / "transcript.txt"
-        transcript = ""
-        if transcript_file.exists():
-            transcript = transcript_file.read_text()
+        content: list = [TextContent(type="text", text=report or "(no report)")]
+        content.extend(_encode_frame(f) for f in frame_files)
 
-        return {
-            "status": "success",
-            "working_dir": work_dir,
-            "frame_count": len(frame_files),
-            "frames": [str(f) for f in frame_files],
-            "transcript": transcript,
-            "output": output,
-        }
+        if not frame_files:
+            content.append(TextContent(
+                type="text",
+                text="Warning: no frames were extracted. See the report above.",
+            ))
+        return content
 
     except subprocess.TimeoutExpired:
-        return {
-            "status": "error",
-            "error": "Video processing timed out (>5 minutes). Try a shorter video.",
-        }
-    except Exception as e:
-        return {
-            "status": "error",
-            "error": str(e),
-        }
-
-
-@server.list_tools()
-async def list_tools():
-    """List available tools."""
-    return [
-        Tool(
-            name="watch_video",
-            description="Watch and analyze a video from URL. Returns frames and transcript.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "description": "Video URL (YouTube, TikTok, Vimeo, etc.) or local file path",
-                    },
-                    "max_frames": {
-                        "type": "integer",
-                        "description": "Maximum number of frames to extract (default 100)",
-                        "default": 100,
-                    },
-                },
-                "required": ["url"],
-            },
-        )
-    ]
-
-
-@server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[ToolResult]:
-    """Handle tool calls."""
-    if name != "watch_video":
-        return [ToolResult(content=[TextContent(text=f"Unknown tool: {name}")])]
-
-    url = arguments.get("url", "").strip()
-    max_frames = arguments.get("max_frames", 100)
-
-    if not url:
-        return [ToolResult(
-            content=[TextContent(text="Error: URL is required")],
-            isError=True,
+        return [TextContent(
+            type="text",
+            text="Video processing timed out (>10 min). Try a shorter video or lower max_frames.",
         )]
-
-    # Run watch
-    result = run_watch(url, max_frames=max_frames)
-
-    if result["status"] == "error":
-        return [ToolResult(
-            content=[TextContent(text=f"Error: {result['error']}")],
-            isError=True,
-        )]
-
-    # Format success response
-    response = f"""Video processed successfully.
-Frames extracted: {result['frame_count']}
-Working directory: {result['working_dir']}
-
-Frames:
-{json.dumps(result['frames'], indent=2)}
-
-Transcript:
-{result['transcript'] if result['transcript'] else '(No transcript available)'}
-"""
-
-    return [ToolResult(content=[TextContent(text=response)])]
-
-
-def run_sse_server(host: str = "0.0.0.0", port: int = 8000):
-    """Run the MCP server over HTTP+SSE."""
-    import asyncio
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.responses import StreamingResponse
-    import uvicorn
-
-    # Create Starlette app
-    app = Starlette()
-
-    # SSE transport for MCP
-    sse_transport = SseServerTransport("/mcp/messages")
-
-    @app.route("/mcp/messages", methods=["GET"])
-    async def mcp_get(request):
-        async def generate():
-            async for msg in sse_transport.aiter_json():
-                yield f"data: {json.dumps(msg)}\n\n"
-        return StreamingResponse(generate(), media_type="text/event-stream")
-
-    @app.route("/mcp/messages", methods=["POST"])
-    async def mcp_post(request):
-        body = await request.json()
-        await sse_transport.handle_message(body)
-        return {"status": "ok"}
-
-    @app.route("/health", methods=["GET"])
-    async def health(request):
-        return {"status": "healthy"}
-
-    # Run Uvicorn
-    uvicorn.run(app, host=host, port=port)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "8000"))
-    run_sse_server(port=port)
+    # streamable-http is the transport claude.ai remote connectors speak.
+    # Endpoint defaults to /mcp on the configured host:port.
+    mcp.run(transport="streamable-http")

@@ -2,26 +2,21 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install system dependencies (ffmpeg, ffprobe needed by claude-video)
+# ffmpeg/ffprobe are shelled out to by the watch scripts for frame + audio extraction.
 RUN apt-get update && apt-get install -y \
     ffmpeg \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install Python deps
+# Install Python deps (mcp SDK + yt-dlp binary on PATH).
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application and scripts
+# App + bundled claude-video scripts.
 COPY server.py .
 COPY scripts/ ./scripts/
 
-# Expose port
+# FastMCP binds $PORT (Render injects it) and serves the MCP endpoint at /mcp.
 EXPOSE 8000
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
-
-# Run server
 CMD ["python", "server.py"]

@@ -3,7 +3,8 @@ services:
     name: video-watcher-mcp
     runtime: docker
     plan: free
-    healthCheckPath: /health
+    # No healthCheckPath: FastMCP only serves /mcp (not a plain 200 on /), so
+    # let Render detect liveness by port binding instead of an HTTP path.
     envVars:
       - key: GROQ_API_KEY
         sync: false
